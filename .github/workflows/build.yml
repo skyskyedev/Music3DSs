@@ -1,0 +1,322 @@
+name: Build Music3DS
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p source assets
+          cat > Makefile <<'EOF_MAKEFILE'
+          .SUFFIXES:
+
+          ifeq ($(strip $(DEVKITARM)),)
+          $(error "Please set DEVKITARM in your environment. export DEVKITARM=<path to>devkitARM")
+          endif
+
+          TOPDIR ?= $(CURDIR)
+          include $(DEVKITARM)/3ds_rules
+
+          .RECIPEPREFIX := >
+
+          TARGET          := Music3DS
+          BUILD           := build
+          SOURCES         := source
+          INCLUDES        := include
+
+          APP_TITLE       := Music3DS
+          APP_DESCRIPTION := Music search, download and player
+          APP_AUTHOR      := Music3DS
+          ICON            := assets/icon.png
+
+          ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+          CFLAGS   := -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH)
+          CFLAGS   += $(INCLUDE) -D__3DS__ -D_GNU_SOURCE=1
+          CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
+          ASFLAGS  := -g $(ARCH)
+          LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+
+          LIBS     := -lcitro2d -lcitro3d -lctru -lm
+          LIBDIRS  := $(PORTLIBS) $(CTRULIB)
+
+          ifneq ($(BUILD),$(notdir $(CURDIR)))
+
+          export OUTPUT  := $(CURDIR)/$(TARGET)
+          export TOPDIR  := $(CURDIR)
+          export VPATH   := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
+          export DEPSDIR := $(CURDIR)/$(BUILD)
+
+          CFILES   := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+          CPPFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
+
+          ifeq ($(strip $(CPPFILES)),)
+            export LD := $(CC)
+          else
+            export LD := $(CXX)
+          endif
+
+          export OFILES  := $(CPPFILES:.cpp=.o) $(CFILES:.c=.o)
+          export INCLUDE := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+                            $(foreach dir,$(LIBDIRS),-I$(dir)/include) \
+                            -I$(CURDIR)/$(BUILD)
+          export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
+          export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
+          export APP_ICON := $(TOPDIR)/$(ICON)
+
+          .PHONY: all clean
+
+          all: $(BUILD)
+
+          $(BUILD):
+          >@mkdir -p $@
+          >@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+
+          clean:
+          >@echo clean ...
+          >@rm -fr $(BUILD) $(TARGET).3dsx $(TARGET).smdh $(TARGET).elf
+
+          else
+
+          DEPENDS := $(OFILES:.o=.d)
+
+          $(OUTPUT).3dsx: $(OUTPUT).elf $(OUTPUT).smdh
+          $(OUTPUT).elf: $(OFILES)
+
+          $(OUTPUT).smdh: $(APP_ICON)
+          >@smdhtool --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" $(APP_ICON) $@
+          >@echo built ... $(notdir $@)
+
+          -include $(DEPENDS)
+
+          endif
+          EOF_MAKEFILE
+          cat > app.rsf <<'EOF_APPRSF'
+          BasicInfo:
+            Title                   : Music3DS
+            CompanyCode             : "00"
+            ProductCode             : CTR-P-M3DS
+            ContentType             : Application
+            Logo                    : Nintendo
+
+          TitleInfo:
+            Category                : Application
+            UniqueId                : 0xF8E01
+
+          Option:
+            UseOnSD                 : true
+            FreeProductCode         : true
+            MediaFootPadding        : false
+            EnableCrypt             : false
+            EnableCompress          : true
+
+          AccessControlInfo:
+            CoreVersion             : 2
+            DescVersion             : 2
+            ReleaseKernelMajor      : "02"
+            ReleaseKernelMinor      : "33"
+            UseExtSaveData          : false
+            FileSystemAccess:
+              - DirectSdmc
+            IdealProcessor          : 0
+            AffinityMask            : 1
+            Priority                : 16
+            MaxCpu                  : 0x9E
+            MemoryType              : Application
+            SystemMode              : 64MB
+            SystemModeExt           : Legacy
+            CpuSpeed                : 804MHz
+            EnableL2Cache           : true
+            CanAccessCore2          : true
+            HandleTableSize         : 0x200
+            DisableDebug            : false
+            EnableForceDebug        : false
+            CanWriteSharedPage      : true
+            CanUsePrivilegedPriority: false
+            CanUseNonAlphaNum       : true
+            CanUseExtraThread       : true
+            ServiceAccessControl:
+              - APT:U
+              - fs:USER
+              - gsp::Gpu
+              - hid:USER
+              - ndm:u
+              - ptm:u
+              - cfg:u
+              - dsp::DSP
+              - soc:U
+              - ssl:C
+              - http:C
+              - am:net
+              - ac:u
+              - csnd:SND
+
+          SystemControlInfo:
+            SaveDataSize: 0KB
+            RemasterVersion: 0
+            StackSize: 0x40000
+          EOF_APPRSF
+          cat > source/main.c <<'EOF_SOURCEMAINC'
+          // Music3DS - Stage 1: dual-screen UI shell (no network/audio yet)
+          #include <3ds.h>
+          #include <citro2d.h>
+          #include <stdbool.h>
+          #include <stdio.h>
+
+          #define NUM_TABS 4
+          #define TAB_W    80
+          #define TAB_H    36
+
+          static const char *TAB_NAMES[NUM_TABS] = {"Search", "Library", "Playlists", "Downloads"};
+          static const char *TAB_HINTS[NUM_TABS] = {
+              "Search songs (stage 2)",
+              "Your downloaded songs (stage 3)",
+              "Your playlists (stage 4)",
+              "Download queue (stage 3)"};
+
+          static C2D_TextBuf g_buf;
+
+          static void text(const char *s, float x, float y, float scale, u32 color) {
+              C2D_Text t;
+              C2D_TextParse(&t, g_buf, s);
+              C2D_TextOptimize(&t);
+              C2D_DrawText(&t, C2D_WithColor, x, y, 0.5f, scale, scale, color);
+          }
+
+          int main(void) {
+              gfxInitDefault();
+              C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+              C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+              C2D_Prepare();
+              osSetSpeedupEnable(true); // New 3DS: higher clock; ignored on Old 3DS
+
+              C3D_RenderTarget *top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+              C3D_RenderTarget *bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+              g_buf = C2D_TextBufNew(4096);
+
+              const u32 BG      = C2D_Color32(8, 12, 28, 255);
+              const u32 PANEL   = C2D_Color32(16, 26, 60, 255);
+              const u32 ACCENT  = C2D_Color32(50, 110, 230, 255);
+              const u32 WHITE   = C2D_Color32(255, 255, 255, 255);
+              const u32 GREY    = C2D_Color32(150, 160, 190, 255);
+
+              int tab = 0;
+              bool playing = false;
+
+              while (aptMainLoop()) {
+                  hidScanInput();
+                  u32 kDown = hidKeysDown();
+                  if (kDown & KEY_START) break;
+                  if (kDown & KEY_R) tab = (tab + 1) % NUM_TABS;
+                  if (kDown & KEY_L) tab = (tab + NUM_TABS - 1) % NUM_TABS;
+                  if (kDown & KEY_A) playing = !playing;
+
+                  if (kDown & KEY_TOUCH) {
+                      touchPosition tp;
+                      hidTouchRead(&tp);
+                      if (tp.py < TAB_H) {
+                          int i = tp.px / TAB_W;
+                          if (i >= 0 && i < NUM_TABS) tab = i;
+                      } else if (tp.py > 190 && tp.px > 120 && tp.px < 200) {
+                          playing = !playing;
+                      }
+                  }
+
+                  C2D_TextBufClear(g_buf);
+                  C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+
+                  // ---- Top screen (400x240): now playing ----
+                  C2D_TargetClear(top, BG);
+                  C2D_SceneBegin(top);
+                  C2D_DrawRectSolid(0, 0, 0, 400, 30, PANEL);
+                  text("Music3DS", 10, 6, 0.7f, WHITE);
+                  text("Now Playing", 150, 70, 0.7f, GREY);
+                  text("Nothing playing", 130, 100, 0.7f, WHITE);
+                  C2D_DrawRectSolid(40, 150, 0, 320, 6, PANEL);
+                  C2D_DrawRectSolid(40, 150, 0, playing ? 40 : 0, 6, ACCENT);
+                  text(playing ? "|| Playing (demo)" : "> Paused", 150, 170, 0.5f, GREY);
+                  text("Stage 1: UI shell", 10, 215, 0.45f, GREY);
+
+                  // ---- Bottom screen (320x240): tabs + content ----
+                  C2D_TargetClear(bot, BG);
+                  C2D_SceneBegin(bot);
+                  for (int i = 0; i < NUM_TABS; i++) {
+                      u32 c = (i == tab) ? ACCENT : PANEL;
+                      C2D_DrawRectSolid(i * TAB_W, 0, 0, TAB_W - 2, TAB_H, c);
+                      text(TAB_NAMES[i], i * TAB_W + 6, 10, 0.45f, WHITE);
+                  }
+                  text(TAB_HINTS[tab], 12, 60, 0.5f, WHITE);
+                  C2D_DrawRectSolid(120, 195, 0, 80, 34, ACCENT);
+                  text(playing ? "Pause" : "Play", 143, 204, 0.55f, WHITE);
+                  text("L/R: tabs  A: play  START: exit", 20, 228, 0.4f, GREY);
+
+                  C3D_FrameEnd(0);
+              }
+
+              C2D_TextBufDelete(g_buf);
+              C2D_Fini();
+              C3D_Fini();
+              gfxExit();
+              return 0;
+          }
+          EOF_SOURCEMAINC
+
+
+      - name: Generate icon, banner, audio
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pil
+          python3 - <<'PYEOF'
+          import wave, struct
+          from PIL import Image, ImageDraw
+          def mk(path, size):
+              im = Image.new("RGB", size, (10, 16, 40))
+              d = ImageDraw.Draw(im)
+              w, h = size
+              d.rectangle([0, 0, w - 1, h - 1], outline=(40, 90, 200), width=max(2, h // 24))
+              cx, cy, r = w // 2, h // 2, h // 6
+              d.ellipse([cx - r * 2, cy + r // 2, cx, cy + r // 2 + int(r * 1.4)], fill=(255, 255, 255))
+              d.rectangle([cx - r // 3, cy - r * 2, cx, cy + r], fill=(255, 255, 255))
+              d.polygon([(cx, cy - r * 2), (cx + int(r * 1.6), cy - r), (cx, cy - int(r * 0.6))], fill=(60, 130, 255))
+              im.save(path)
+          mk("assets/icon.png", (48, 48))
+          mk("assets/banner.png", (256, 128))
+          wf = wave.open("assets/silence.wav", "wb")
+          wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(32000)
+          wf.writeframes(struct.pack("<hh", 0, 0) * 32000)
+          wf.close()
+          PYEOF
+
+      - name: Build .3dsx
+        run: make
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Music3DS-3dsx
+          path: |
+            Music3DS.3dsx
+            Music3DS.smdh
+
+      - name: Build .cia (best effort)
+        continue-on-error: true
+        run: |
+          apt-get install -y build-essential git zlib1g-dev libpng-dev
+          git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git
+          make -C Project_CTR/makerom deps || true
+          make -C Project_CTR/makerom -j2
+          git clone --recursive --depth 1 https://github.com/Steveice10/bannertool.git
+          make -C bannertool
+          MAKEROM=$(find Project_CTR/makerom -type f -name makerom | head -n1)
+          BT=$(find bannertool -type f -name bannertool | head -n1)
+          $BT makebanner -i assets/banner.png -a assets/silence.wav -o banner.bnr
+          $MAKEROM -f cia -o Music3DS.cia -elf Music3DS.elf -rsf app.rsf -icon Music3DS.smdh -banner banner.bnr -exefslogo -target t
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Music3DS-cia
+          path: Music3DS.cia
+          if-no-files-found: warn
